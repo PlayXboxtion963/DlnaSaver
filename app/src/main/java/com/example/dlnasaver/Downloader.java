@@ -2,6 +2,7 @@ package com.example.dlnasaver;
 
 import android.content.ContentValues;
 import android.content.Context;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -45,7 +46,7 @@ public class Downloader {
         this.state = state;
     }
 
-    public void enqueue(String url, String title) {
+    public void enqueue(String url, String title, String meta) {
         if (url == null || url.isEmpty()) return;
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             state.log("不支持的媒体协议: " + url);
@@ -59,10 +60,11 @@ public class Downloader {
             inFlight.add(url);
             handled.add(url);
         }
+        final MediaTags.Tags tags = MediaTags.parse(meta);
         pool.execute(() -> {
             String display = title;
             try {
-                display = download(url, title);
+                display = download(url, title, tags);
             } catch (Exception e) {
                 state.log("下载失败: " + e);
                 emit("error", display == null ? "媒体" : display, 0, 0, "");
@@ -75,7 +77,7 @@ public class Downloader {
 
     public void shutdown() { pool.shutdownNow(); }
 
-    private String download(String url, String title) throws Exception {
+    private String download(String url, String title, MediaTags.Tags tags) throws Exception {
         boolean hls = isHls(url);
         File partsDir = new File(ctx.getExternalFilesDir(null), "parts");
         if (!partsDir.exists()) partsDir.mkdirs();
@@ -103,6 +105,8 @@ public class Downloader {
             stream(conn.getInputStream(), new FileOutputStream(tmp, append), display, resume, total);
             conn.disconnect();
         }
+        // 把投屏 DIDL 里的标题/歌手/专辑/封面写成 ID3v2 标签，失败不影响文件本身
+        try { MediaTags.apply(tmp, display, tags); } catch (Exception ignored) {}
         Uri publicUri = publish(tmp, display);
         long size = tmp.length();
         if (!tmp.delete()) tmp.deleteOnExit();
@@ -247,6 +251,9 @@ public class Downloader {
                 while ((n = is.read(b)) != -1) os.write(b, 0, n);
                 os.flush();
             }
+            // 触发系统媒体扫描，让音乐 App 从 ID3 读到歌手/专辑/封面
+            MediaScannerConnection.scanFile(ctx, new String[]{out.getAbsolutePath()},
+                    new String[]{mime}, null);
             return Uri.fromFile(out);
         }
     }

@@ -238,13 +238,14 @@ public class UpnpHttpServer implements Runnable {
                     state.loadMedia(uri, meta);
                     String title = Util.didlTitle(meta);
                     state.log("收到投屏: " + (title.isEmpty() ? uri : title));
-                    downloader.enqueue(uri, title);
+                    downloader.enqueue(uri, title, meta);
                     return "";
                 }
                 case "Play": {
                     state.beginPlay();
                     if (!state.currentUri.isEmpty())
-                        downloader.enqueue(state.currentUri, Util.didlTitle(state.currentMetaData));
+                        downloader.enqueue(state.currentUri, Util.didlTitle(state.currentMetaData),
+                                state.currentMetaData);
                     return "";
                 }
                 case "Pause": state.setTransportState("PAUSED_PLAYBACK"); return "";
