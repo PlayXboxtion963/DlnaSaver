@@ -2,6 +2,7 @@ package com.example.dlnasaver;
 
 import android.content.ContentValues;
 import android.content.Context;
+import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -107,12 +108,13 @@ public class Downloader {
         }
         // 把投屏 DIDL 里的标题/歌手/专辑/封面写成 ID3v2 标签，失败不影响文件本身
         try { MediaTags.apply(tmp, display, tags); } catch (Exception ignored) {}
-        Uri publicUri = publish(tmp, display);
+        Published pub = publish(tmp, display);
         long size = tmp.length();
         if (!tmp.delete()) tmp.deleteOnExit();
-        state.log("已保存: " + display + " (" + Util.humanSize(size) + ") → Download/" + SUBDIR);
-        emit("done", display, 100, size, publicUri == null ? "" : publicUri.toString());
-        return display;
+        state.log("已保存: " + pub.name + " (" + Util.humanSize(size) + ") → Download/" + SUBDIR);
+        // 用真实落盘名（重名时系统会自动加 (1)/(2) 后缀），界面才能正确关联到这个文件
+        emit("done", pub.name, 100, size, pub.uri == null ? "" : pub.uri.toString());
+        return pub.name;
     }
 
     private void stream(InputStream in, OutputStream out, String display, long start, long total)
@@ -210,7 +212,14 @@ public class Downloader {
         return c;
     }
 
-    private Uri publish(File tmp, String display) throws Exception {
+    /** publish 的结果：可访问的 URI 与系统最终采用的文件名（重名时可能带后缀）。 */
+    private static class Published {
+        final Uri uri;
+        final String name;
+        Published(Uri uri, String name) { this.uri = uri; this.name = name; }
+    }
+
+    private Published publish(File tmp, String display) throws Exception {
         String ext = display.contains(".") ? display.substring(display.lastIndexOf('.') + 1) : "bin";
         String mime = Util.mimeOf(ext.toLowerCase(Locale.US));
         if (Build.VERSION.SDK_INT >= 29) {
@@ -233,7 +242,16 @@ public class Downloader {
             ContentValues done = new ContentValues();
             done.put(MediaStore.Downloads.IS_PENDING, 0);
             ctx.getContentResolver().update(uri, done, null, null);
-            return uri;
+            // MediaStore 遇到同名文件会自动改名，取回它最终采用的名字
+            String realName = display;
+            try (Cursor c = ctx.getContentResolver().query(uri,
+                    new String[]{MediaStore.Downloads.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    String s = c.getString(0);
+                    if (s != null && !s.isEmpty()) realName = s;
+                }
+            } catch (Exception ignored) {}
+            return new Published(uri, realName);
         } else {
             File dir = new File(Environment.getExternalStoragePublicDirectory(
                     Environment.DIRECTORY_DOWNLOADS), SUBDIR);
@@ -254,7 +272,7 @@ public class Downloader {
             // 触发系统媒体扫描，让音乐 App 从 ID3 读到歌手/专辑/封面
             MediaScannerConnection.scanFile(ctx, new String[]{out.getAbsolutePath()},
                     new String[]{mime}, null);
-            return Uri.fromFile(out);
+            return new Published(Uri.fromFile(out), out.getName());
         }
     }
 

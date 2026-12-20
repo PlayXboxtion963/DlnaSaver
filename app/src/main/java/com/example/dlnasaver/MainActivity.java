@@ -9,6 +9,9 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -20,6 +23,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -28,8 +32,14 @@ import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
 
@@ -42,6 +52,18 @@ public class MainActivity extends Activity {
     private ListView listFiles;
     private FileAdapter adapter;
     private final List<FileItem> items = new ArrayList<>();
+    /** 从文件内嵌标签读出的歌手/专辑/封面，以文件 URI 为键（重名文件互不干扰），仅主线程读写。 */
+    private final Map<String, TrackInfo> trackInfo = new HashMap<>();
+    private final Set<String> loading = new HashSet<>();
+    private final ExecutorService infoPool = Executors.newFixedThreadPool(2);
+
+    private static class TrackInfo {
+        final String artist, album;
+        final Bitmap cover;
+        TrackInfo(String artist, String album, Bitmap cover) {
+            this.artist = artist; this.album = album; this.cover = cover;
+        }
+    }
 
     private static class FileItem {
         String name, uri;
@@ -181,7 +203,11 @@ public class MainActivity extends Activity {
 
     private void addFile(String name, long size, String uri) {
         if (name == null) return;
-        items.add(0, new FileItem(name, size, uri == null ? "" : uri));
+        String u = uri == null ? "" : uri;
+        // 新文件已完成写标签，强制重新读一次，避免命中同名旧文件的「无封面」缓存
+        trackInfo.remove(u);
+        loading.remove(u);
+        items.add(0, new FileItem(name, size, u));
         trimHistory();
     }
 
@@ -210,12 +236,72 @@ public class MainActivity extends Activity {
             if (v == null) v = LayoutInflater.from(MainActivity.this)
                     .inflate(R.layout.item_file, parent, false);
             FileItem it = items.get(p);
-            ((TextView) v.findViewById(R.id.ivIcon)).setText(iconOf(it.name));
+            ImageView cover = v.findViewById(R.id.ivCover);
+            TextView icon = v.findViewById(R.id.ivIcon);
+            TrackInfo ti = trackInfo.get(it.uri);
+            if (ti != null && ti.cover != null) {
+                cover.setImageBitmap(ti.cover);
+                icon.setVisibility(View.GONE);
+            } else {
+                cover.setImageBitmap(null);
+                icon.setVisibility(View.VISIBLE);
+                icon.setText(iconOf(it.name));
+            }
             ((TextView) v.findViewById(R.id.tvName)).setText(it.name);
-            ((TextView) v.findViewById(R.id.tvMeta)).setText(Util.humanSize(it.size) + "   ·   已保存到 DLNA-Downloads");
+            String meta = Util.humanSize(it.size);
+            if (ti != null) {
+                String line = !ti.artist.isEmpty() && !ti.album.isEmpty()
+                        ? ti.artist + " - " + ti.album
+                        : (!ti.artist.isEmpty() ? ti.artist : ti.album);
+                if (!line.isEmpty()) meta += "   ·   " + line;
+            }
+            ((TextView) v.findViewById(R.id.tvMeta)).setText(meta);
+            if (ti == null && !it.uri.isEmpty() && !loading.contains(it.uri)) {
+                loading.add(it.uri);
+                loadInfo(it.uri);
+            }
             return v;
         }
     }
+
+    /** 后台读取文件内嵌标签（歌手/专辑/封面），完成后回主线程刷新列表。 */
+    private void loadInfo(final String uri) {
+        infoPool.execute(() -> {
+            MediaMetadataRetriever r = new MediaMetadataRetriever();
+            String artist = "", album = "";
+            Bitmap cover = null;
+            try {
+                r.setDataSource(MainActivity.this, Uri.parse(uri));
+                artist = nz(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST));
+                album = nz(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM));
+                byte[] pic = r.getEmbeddedPicture();
+                if (pic != null) {
+                    BitmapFactory.Options o = new BitmapFactory.Options();
+                    o.inJustDecodeBounds = true;
+                    BitmapFactory.decodeByteArray(pic, 0, pic.length, o);
+                    int s = 1;
+                    while (o.outWidth > 0 && o.outHeight > 0
+                            && (o.outWidth / s > 160 || o.outHeight / s > 160)) s *= 2;
+                    o.inJustDecodeBounds = false;
+                    o.inSampleSize = s;
+                    cover = BitmapFactory.decodeByteArray(pic, 0, pic.length, o);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try { r.release(); } catch (Exception ignored) {}
+            }
+            if ("<unknown>".equalsIgnoreCase(artist) || "unknown".equalsIgnoreCase(artist)) artist = "";
+            if ("<unknown>".equalsIgnoreCase(album) || "unknown".equalsIgnoreCase(album)) album = "";
+            final String a = artist, b = album;
+            final Bitmap c = cover;
+            runOnUiThread(() -> {
+                trackInfo.put(uri, new TrackInfo(a, b, c));
+                adapter.notifyDataSetChanged();
+            });
+        });
+    }
+
+    private static String nz(String s) { return s == null ? "" : s.trim(); }
 
     private void loadExisting() {
         try {

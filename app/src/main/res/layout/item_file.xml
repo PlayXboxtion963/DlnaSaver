@@ -14,6 +14,13 @@
         android:layout_height="40dp"
         android:background="@drawable/bg_icon">
 
+        <ImageView
+            android:id="@+id/ivCover"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:scaleType="centerCrop"
+            android:contentDescription="@string/app_name" />
+
         <TextView
             android:id="@+id/ivIcon"
             android:layout_width="match_parent"
