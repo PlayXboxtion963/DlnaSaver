@@ -50,44 +50,43 @@
         android:paddingRight="16dp"
         android:paddingTop="16dp">
 
-        <!-- 接收进度 -->
+        <!-- 正在下载：每个任务一行、各自独立的进度条，避免多任务共用一个进度条乱跳 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:orientation="vertical"
             android:background="@drawable/bg_card"
-            android:padding="18dp">
+            android:paddingLeft="18dp"
+            android:paddingRight="18dp"
+            android:paddingTop="16dp"
+            android:paddingBottom="16dp">
 
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:orientation="horizontal" android:gravity="center_vertical">
-                <TextView android:layout_width="0dp" android:layout_weight="1"
-                    android:layout_height="wrap_content" android:text="接收进度"
+                <TextView android:id="@+id/tvTaskTitle"
+                    android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="wrap_content" android:text="正在下载"
                     android:textSize="13sp" android:textStyle="bold" android:textColor="@color/ink" />
-                <TextView android:id="@+id/tvPercent" android:layout_width="wrap_content"
-                    android:layout_height="wrap_content" android:text="0%"
-                    android:textSize="14sp" android:textStyle="bold" android:textColor="@color/accent" />
+                <TextView android:id="@+id/tvTaskCount" android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" android:text=""
+                    android:textSize="12sp" android:textStyle="bold" android:textColor="@color/accent" />
             </LinearLayout>
 
-            <ProgressBar
-                android:id="@+id/progressBar"
-                style="?android:attr/progressBarStyleHorizontal"
+            <LinearLayout android:id="@+id/taskContainer"
                 android:layout_width="match_parent"
-                android:layout_height="8dp"
-                android:layout_marginTop="14dp"
-                android:max="100"
-                android:progress="0"
-                android:progressDrawable="@drawable/progress_bar" />
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:layout_marginTop="6dp" />
 
-            <TextView android:id="@+id/tvDownloadName"
+            <TextView android:id="@+id/tvTaskEmpty"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 android:singleLine="true"
-                android:ellipsize="middle"
                 android:text="等待投屏…"
                 android:textSize="12sp"
-                android:textColor="@color/ink2" />
+                android:textColor="@color/ink3" />
         </LinearLayout>
 
         <TextView

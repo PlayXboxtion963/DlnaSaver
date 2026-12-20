@@ -15,6 +15,10 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /** 前台服务：持有组播锁，驱动 SSDP + UPnP HTTP/SOAP + 下载器。 */
 public class DlnaReceiverService extends Service implements ReceiverState.Listener {
 
@@ -41,6 +45,17 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
     private NotificationManager notificationManager;
     private volatile String lastDownload = "";
     private volatile int lastPercent = 0;
+
+    /** 活跃下载任务，供通知汇总与 Activity 重建时恢复列表；只在服务线程/主线程简单同步访问。 */
+    private static class Task {
+        String name;
+        int percent;
+        boolean waiting;
+        Task(String name, int percent, boolean waiting) {
+            this.name = name; this.percent = percent; this.waiting = waiting;
+        }
+    }
+    private final LinkedHashMap<Long, Task> tasks = new LinkedHashMap<>();
 
     public static void start(Context ctx) {
         Intent i = new Intent(ctx, DlnaReceiverService.class).setAction(ACTION_START);
@@ -134,6 +149,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         state.eventSender = null;
+        synchronized (tasks) { tasks.clear(); }
         state.endPlayback();
         state.log("===== DLNA 接收器停止 =====");
         sendStatus();
@@ -164,32 +180,105 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
     }
 
     @Override
-    public void onDownload(String action, String name, int percent, long size, String uri) {
+    public void onDownload(long id, String action, String name, int percent, long size, String uri) {
         Bundle b = new Bundle();
+        b.putLong("id", id);
         b.putString("action", action);
         b.putString("name", name);
         b.putInt("percent", percent);
         b.putLong("size", size);
         b.putString("uri", uri);
         broadcast(ACTION_DOWNLOAD, b);
+        synchronized (tasks) {
+            switch (action) {
+                case "queued":
+                    tasks.put(id, new Task(name, 0, true));
+                    break;
+                case "start":
+                    tasks.put(id, new Task(name, 0, false));
+                    break;
+                case "progress": {
+                    Task t = tasks.get(id);
+                    if (t == null) tasks.put(id, new Task(name, percent, false));
+                    else { t.name = name; t.percent = percent; t.waiting = false; }
+                    break;
+                }
+                case "done":
+                case "error":
+                    tasks.remove(id);
+                    break;
+            }
+        }
         switch (action) {
+            case "queued":
             case "start":
             case "progress":
                 lastDownload = name;
                 lastPercent = percent;
-                notificationManager.notify(NOTIFICATION_ID,
-                        notification(name + "  ·  " + percent + "%", percent));
+                notifyAggregate();
                 break;
             case "done":
-                lastPercent = 100;
-                notificationManager.notify(NOTIFICATION_ID,
-                        notification("已保存 " + name + " (" + Util.humanSize(size) + ")", -1));
                 // 下载完成不改状态：由 AVTransport 状态机在曲目末尾自然结束并释放设备
+                if (activeCount() > 0) {
+                    notifyAggregate();
+                } else {
+                    lastPercent = 100;
+                    notificationManager.notify(NOTIFICATION_ID,
+                            notification("已保存 " + name + " (" + Util.humanSize(size) + ")", -1));
+                }
                 break;
             case "error":
-                notificationManager.notify(NOTIFICATION_ID, notification("下载失败: " + name, -1));
+                if (activeCount() > 0) notifyAggregate();
+                else notificationManager.notify(NOTIFICATION_ID, notification("下载失败: " + name, -1));
                 break;
         }
+    }
+
+    private int activeCount() { synchronized (tasks) { return tasks.size(); } }
+
+    /**
+     * 通知栏只显示一个进度，多任务时若跟着最后一个事件走就会来回乱跳。
+     * 这里用所有活跃任务的平均进度做汇总，单任务时保持原来的「歌名 · N%」。
+     */
+    private void notifyAggregate() {
+        String text;
+        int progress;
+        synchronized (tasks) {
+            int n = tasks.size();
+            if (n == 0) return;
+            if (n == 1) {
+                Task t = tasks.values().iterator().next();
+                text = t.name + "  ·  " + t.percent + "%";
+                progress = t.percent;
+            } else {
+                // 排队的任务按 0% 算会拉低整体进度，汇总时只统计真正在下载的任务
+                long sum = 0;
+                int active = 0;
+                for (Task t : tasks.values()) {
+                    if (!t.waiting) { sum += t.percent; active++; }
+                }
+                progress = active > 0 ? (int) (sum / active) : 0;
+                text = "正在下载 " + n + " 个文件"
+                        + (n > active ? "（" + (n - active) + " 排队）" : "")
+                        + "  ·  " + progress + "%";
+            }
+        }
+        notificationManager.notify(NOTIFICATION_ID, notification(text, progress));
+    }
+
+    private ArrayList<Bundle> taskSnapshot() {
+        ArrayList<Bundle> snap = new ArrayList<>();
+        synchronized (tasks) {
+            for (Map.Entry<Long, Task> e : tasks.entrySet()) {
+                Bundle t = new Bundle();
+                t.putLong("id", e.getKey());
+                t.putString("name", e.getValue().name);
+                t.putInt("percent", e.getValue().percent);
+                t.putBoolean("waiting", e.getValue().waiting);
+                snap.add(t);
+            }
+        }
+        return snap;
     }
 
     private void sendStatus() {
@@ -202,6 +291,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         b.putString("uri", state.currentUri);
         b.putString("last", lastDownload);
         b.putInt("percent", lastPercent);
+        b.putParcelableArrayList("tasks", taskSnapshot());
         broadcast(ACTION_STATUS, b);
     }
 

@@ -28,7 +28,7 @@ import java.util.concurrent.Executors;
 public class UpnpHttpServer implements Runnable {
 
     private static final String TAG = "DLNASaver";
-    private static final String SERVER = "Linux/5.10 UPnP/1.1 DLNADOC/1.50 DLNASaver/1.2";
+    private static final String SERVER = "Linux/5.10 UPnP/1.1 DLNADOC/1.50 DLNASaver/1.3";
     /** 排查时改为 true，可用 adb logcat -s DLNASaver:V 查看完整 SOAP 序列；界面始终不显示日志。 */
     private static final boolean DEBUG = false;
 

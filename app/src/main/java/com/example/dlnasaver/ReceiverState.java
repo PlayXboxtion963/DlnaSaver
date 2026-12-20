@@ -17,8 +17,8 @@ public class ReceiverState {
         void onLog(String line);
         void onStatus();
         void onTransportState(String state);
-        /** action: start | progress | done | error */
-        void onDownload(String action, String name, int percent, long size, String uri);
+        /** id 唯一标识一次下载任务；action: start | progress | done | error */
+        void onDownload(long id, String action, String name, int percent, long size, String uri);
     }
 
     /** DIDL 未提供 duration 时的默认曲目时长（4 分钟）。 */

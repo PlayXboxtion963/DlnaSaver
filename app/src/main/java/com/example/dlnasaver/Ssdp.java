@@ -14,7 +14,7 @@ public class Ssdp implements Runnable {
 
     private static final String GROUP = "239.255.255.250";
     private static final int PORT = 1900;
-    private static final String SERVER = "Linux/5.10 UPnP/1.1 DLNADOC/1.50 DLNASaver/1.2";
+    private static final String SERVER = "Linux/5.10 UPnP/1.1 DLNADOC/1.50 DLNASaver/1.3";
 
     private final ReceiverState state;
     private final Random random = new Random();

@@ -24,6 +24,7 @@ import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -34,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -46,11 +48,14 @@ public class MainActivity extends Activity {
     /** 下载历史最多保留的条数，超出后自动剔除最久的记录（只影响列表，不删除已下载文件）。 */
     private static final int MAX_HISTORY = 50;
 
-    private TextView tvBadge, tvPercent, tvDownloadName, tvEmpty;
-    private ProgressBar progressBar;
+    private TextView tvBadge, tvTaskTitle, tvTaskCount, tvTaskEmpty, tvEmpty;
+    private LinearLayout taskContainer;
     private Button btnFolder;
     private ListView listFiles;
     private FileAdapter adapter;
+    /** 按任务 id 分行显示进度；LinkedHashMap 保持任务出现顺序稳定，不再互相覆盖。 */
+    private final LinkedHashMap<Long, TaskRow> activeTasks = new LinkedHashMap<>();
+    private boolean statusRestored = false;
     private final List<FileItem> items = new ArrayList<>();
     /** 从文件内嵌标签读出的歌手/专辑/封面，以文件 URI 为键（重名文件互不干扰），仅主线程读写。 */
     private final Map<String, TrackInfo> trackInfo = new HashMap<>();
@@ -63,6 +68,14 @@ public class MainActivity extends Activity {
         TrackInfo(String artist, String album, Bitmap cover) {
             this.artist = artist; this.album = album; this.cover = cover;
         }
+    }
+
+    private static class TaskRow {
+        final View view;
+        String name;
+        int percent;
+        boolean waiting;
+        TaskRow(View view) { this.view = view; name = ""; percent = 0; waiting = false; }
     }
 
     private static class FileItem {
@@ -81,22 +94,25 @@ public class MainActivity extends Activity {
             if (DlnaReceiverService.ACTION_STATUS.equals(a)) {
                 applyStatus(i);
             } else if (DlnaReceiverService.ACTION_DOWNLOAD.equals(a)) {
+                // id 把每个任务绑定到自己的那一行，多个文件同时下载时进度互不干扰
+                long id = i.getLongExtra("id", -1);
+                if (id < 0) id = ((long) nameKeyOf(i.getStringExtra("name")).hashCode()) & 0x7fffffffL;
                 String action = i.getStringExtra("action");
                 String name = i.getStringExtra("name");
                 if ("done".equals(action)) {
                     // 完成时必须显式置满，否则进度条会停在最后一次 progress（常见 82%~99%）
-                    progressBar.setProgress(100);
-                    tvPercent.setText("100%");
-                    if (name != null && !name.isEmpty()) tvDownloadName.setText(name);
+                    upsertTask(id, name, 100, false);
+                    removeTask(id);
                     addFile(name, i.getLongExtra("size", 0), i.getStringExtra("uri"));
                     Toast.makeText(MainActivity.this, "已保存: " + name, Toast.LENGTH_SHORT).show();
                 } else if ("error".equals(action)) {
+                    removeTask(id);
                     Toast.makeText(MainActivity.this, "下载失败: " + name, Toast.LENGTH_SHORT).show();
+                } else if ("queued".equals(action)) {
+                    // 排队中的任务也占一行，显示「排队中」，不占用别人的进度条
+                    upsertTask(id, name, 0, true);
                 } else {
-                    int pct = i.getIntExtra("percent", 0);
-                    tvPercent.setText(pct + "%");
-                    progressBar.setProgress(pct);
-                    if (name != null && !name.isEmpty()) tvDownloadName.setText(name);
+                    upsertTask(id, name, i.getIntExtra("percent", 0), false);
                 }
             }
         }
@@ -108,10 +124,11 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
         setupStatusBar();
         tvBadge = findViewById(R.id.tvBadge);
-        tvPercent = findViewById(R.id.tvPercent);
-        tvDownloadName = findViewById(R.id.tvDownloadName);
+        tvTaskTitle = findViewById(R.id.tvTaskTitle);
+        tvTaskCount = findViewById(R.id.tvTaskCount);
+        tvTaskEmpty = findViewById(R.id.tvTaskEmpty);
         tvEmpty = findViewById(R.id.tvEmpty);
-        progressBar = findViewById(R.id.progressBar);
+        taskContainer = findViewById(R.id.taskContainer);
         btnFolder = findViewById(R.id.btnFolder);
         listFiles = findViewById(R.id.listFiles);
 
@@ -140,6 +157,7 @@ public class MainActivity extends Activity {
         else registerReceiver(receiver, f);
 
         loadExisting();
+        updateTaskHeader();
         applyStatus(null);
         // APP 一打开即自动开始接收，无需用户手动点任何按钮
         if (!DlnaReceiverService.isRunning()) {
@@ -152,12 +170,58 @@ public class MainActivity extends Activity {
     private void applyStatus(Intent i) {
         boolean on = i != null ? i.getBooleanExtra("running", false) : DlnaReceiverService.isRunning();
         tvBadge.setText(on ? "●  运行中" : "○  未启动");
-        if (i == null) return;
-        int pct = i.getIntExtra("percent", 0);
-        progressBar.setProgress(pct);
-        tvPercent.setText(pct + "%");
-        String last = i.getStringExtra("last");
-        tvDownloadName.setText(last == null || last.isEmpty() ? "等待投屏…" : last);
+        if (i == null || statusRestored || !activeTasks.isEmpty()) return;
+        // Activity 重建时从服务的状态快照恢复正在下载的任务；之后靠各自的进度广播增量更新
+        ArrayList<Bundle> snap = i.getParcelableArrayListExtra("tasks");
+        if (snap != null && !snap.isEmpty()) {
+            restoreTasks(snap);
+            statusRestored = true;
+        }
+    }
+
+    private static String nameKeyOf(String s) { return s == null ? "" : s; }
+
+    /** 新增或刷新某一行，只更新该任务的文本与进度条。 */
+    private void upsertTask(long id, String name, int pct, boolean waiting) {
+        TaskRow r = activeTasks.get(id);
+        if (r == null) {
+            View v = LayoutInflater.from(this).inflate(R.layout.item_task, taskContainer, false);
+            r = new TaskRow(v);
+            activeTasks.put(id, r);
+            taskContainer.addView(v);
+        }
+        if (name != null && !name.isEmpty()) r.name = name;
+        r.percent = pct;
+        r.waiting = waiting;
+        ((TextView) r.view.findViewById(R.id.tvTaskName))
+                .setText(r.name.isEmpty() ? "媒体" : r.name);
+        ((TextView) r.view.findViewById(R.id.tvTaskPercent))
+                .setText(waiting ? "排队中" : pct + "%");
+        ((ProgressBar) r.view.findViewById(R.id.taskProgress)).setProgress(waiting ? 0 : pct);
+        updateTaskHeader();
+    }
+
+    private void removeTask(long id) {
+        TaskRow r = activeTasks.remove(id);
+        if (r != null) taskContainer.removeView(r.view);
+        updateTaskHeader();
+    }
+
+    private void restoreTasks(ArrayList<Bundle> snap) {
+        for (TaskRow r : activeTasks.values()) taskContainer.removeView(r.view);
+        activeTasks.clear();
+        for (Bundle t : snap) {
+            upsertTask(t.getLong("id"), t.getString("name"), t.getInt("percent"),
+                    t.getBoolean("waiting", false));
+        }
+        updateTaskHeader();
+    }
+
+    private void updateTaskHeader() {
+        int n = activeTasks.size();
+        tvTaskTitle.setText(n > 1 ? "正在下载 (" + n + ")" : "正在下载");
+        tvTaskCount.setText(n > 0 ? n + " 个任务" : "");
+        tvTaskEmpty.setVisibility(n == 0 ? View.VISIBLE : View.GONE);
     }
 
     /** 状态栏透明、渐变延伸到底；顶部间距用系统 inset，自动适配不同状态栏高度与刘海。 */

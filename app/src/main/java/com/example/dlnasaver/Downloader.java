@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 把投屏推过来的 URL 下载到 Download/DLNA-Downloads。
@@ -37,10 +38,13 @@ public class Downloader {
 
     private final Context ctx;
     private final ReceiverState state;
-    private final ExecutorService pool = Executors.newFixedThreadPool(2);
+    /** 4 个并发下载；超出的任务排队，但仍会在界面列表里显示为「排队中」。 */
+    private final ExecutorService pool = Executors.newFixedThreadPool(4);
     private final Set<String> inFlight = Collections.synchronizedSet(new HashSet<String>());
     /** 已处理过的 URL，避免 Play 等后续动作触发重复下载。 */
     private final Set<String> handled = Collections.synchronizedSet(new HashSet<String>());
+    /** 每个下载任务的唯一 id，随 start/progress/done/error 一起上报，界面才能分行显示。 */
+    private final AtomicLong taskSeq = new AtomicLong();
 
     public Downloader(Context ctx, ReceiverState state) {
         this.ctx = ctx.getApplicationContext();
@@ -62,13 +66,23 @@ public class Downloader {
             handled.add(url);
         }
         final MediaTags.Tags tags = MediaTags.parse(meta);
+        final long id = taskSeq.incrementAndGet();
+        // 入队即上报，让排队中的任务也出现在列表，不用等线程空出来才开始显示
+        String hint = title;
+        if (hint == null || hint.isEmpty()) {
+            String p = url;
+            int q = p.indexOf('?');
+            if (q > 0) p = p.substring(0, q);
+            hint = p.substring(p.lastIndexOf('/') + 1);
+        }
+        emit(id, "queued", hint, 0, 0, "");
         pool.execute(() -> {
             String display = title;
             try {
-                display = download(url, title, tags);
+                display = download(id, url, title, tags);
             } catch (Exception e) {
                 state.log("下载失败: " + e);
-                emit("error", display == null ? "媒体" : display, 0, 0, "");
+                emit(id, "error", display == null ? "媒体" : display, 0, 0, "");
                 synchronized (inFlight) { handled.remove(url); } // 允许下次推送重试
             } finally {
                 inFlight.remove(url);
@@ -78,7 +92,7 @@ public class Downloader {
 
     public void shutdown() { pool.shutdownNow(); }
 
-    private String download(String url, String title, MediaTags.Tags tags) throws Exception {
+    private String download(long id, String url, String title, MediaTags.Tags tags) throws Exception {
         boolean hls = isHls(url);
         File partsDir = new File(ctx.getExternalFilesDir(null), "parts");
         if (!partsDir.exists()) partsDir.mkdirs();
@@ -87,7 +101,7 @@ public class Downloader {
         String display;
         if (hls) {
             display = makeName(title, url, null, true);
-            downloadHls(url, tmp, display);
+            downloadHls(id, url, tmp, display);
         } else {
             long resume = tmp.exists() ? tmp.length() : 0;
             HttpURLConnection conn = open(url, resume);
@@ -102,8 +116,8 @@ public class Downloader {
             long len = conn.getContentLengthLong();
             long total = resume + (len > 0 ? len : 0);
             state.log("开始下载: " + display + (append ? " (断点续传 " + Util.humanSize(resume) + ")" : ""));
-            emit("start", display, 0, 0, "");
-            stream(conn.getInputStream(), new FileOutputStream(tmp, append), display, resume, total);
+            emit(id, "start", display, 0, 0, "");
+            stream(id, conn.getInputStream(), new FileOutputStream(tmp, append), display, resume, total);
             conn.disconnect();
         }
         // 把投屏 DIDL 里的标题/歌手/专辑/封面写成 ID3v2 标签，失败不影响文件本身
@@ -113,11 +127,11 @@ public class Downloader {
         if (!tmp.delete()) tmp.deleteOnExit();
         state.log("已保存: " + pub.name + " (" + Util.humanSize(size) + ") → Download/" + SUBDIR);
         // 用真实落盘名（重名时系统会自动加 (1)/(2) 后缀），界面才能正确关联到这个文件
-        emit("done", pub.name, 100, size, pub.uri == null ? "" : pub.uri.toString());
+        emit(id, "done", pub.name, 100, size, pub.uri == null ? "" : pub.uri.toString());
         return pub.name;
     }
 
-    private void stream(InputStream in, OutputStream out, String display, long start, long total)
+    private void stream(long id, InputStream in, OutputStream out, String display, long start, long total)
             throws Exception {
         long written = start;
         try (InputStream i = in; OutputStream o = out) {
@@ -134,7 +148,7 @@ public class Downloader {
                         : (int) Math.min(99, written / (512 * 1024));
                 long now = System.currentTimeMillis();
                 if (now - lastEmit > 400 && pct != lastPct) {
-                    emit("progress", display, pct, written, "");
+                    emit(id, "progress", display, pct, written, "");
                     lastEmit = now;
                     lastPct = pct;
                 }
@@ -149,7 +163,7 @@ public class Downloader {
     }
 
     /** 极简 HLS：取媒体播放列表里的分片顺序拼接成单个 .ts 文件（TS 可直接拼接）。 */
-    private void downloadHls(String url, File tmp, String display) throws Exception {
+    private void downloadHls(long id, String url, File tmp, String display) throws Exception {
         List<String> segments = new ArrayList<>();
         String playlist = fetchText(url);
         parsePlaylist(url, playlist, segments, null);
@@ -160,7 +174,7 @@ public class Downloader {
         }
         if (segments.isEmpty()) throw new Exception("m3u8 播放列表中没有分片");
         state.log("HLS 播放列表: " + segments.size() + " 个分片，合并为 .ts");
-        emit("start", display, 0, 0, "");
+        emit(id, "start", display, 0, 0, "");
         try (FileOutputStream out = new FileOutputStream(tmp, false)) {
             for (int i = 0; i < segments.size(); i++) {
                 HttpURLConnection c = open(segments.get(i), 0);
@@ -171,7 +185,7 @@ public class Downloader {
                 }
                 c.disconnect();
                 int pct = (i + 1) * 100 / segments.size();
-                emit("progress", display, pct, tmp.length(), "");
+                emit(id, "progress", display, pct, tmp.length(), "");
             }
             out.flush();
         }
@@ -333,8 +347,8 @@ public class Downloader {
         return p.endsWith(".m3u8") || p.contains(".m3u8?");
     }
 
-    private void emit(String action, String name, int pct, long size, String uri) {
+    private void emit(long id, String action, String name, int pct, long size, String uri) {
         ReceiverState.Listener l = state.listener;
-        if (l != null) l.onDownload(action, name, pct, size, uri);
+        if (l != null) l.onDownload(id, action, name, pct, size, uri);
     }
 }
