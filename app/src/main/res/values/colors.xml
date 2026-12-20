@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#FFF4F6FB</color>
+    <color name="card">#FFFFFFFF</color>
+    <color name="ink">#FF1B2230</color>
+    <color name="ink2">#FF5A6478</color>
+    <color name="ink3">#FF98A2B3</color>
+    <color name="line">#FFE9EDF5</color>
+    <color name="accent">#FF4A6CF7</color>
+    <color name="accent2">#FF7B5CF0</color>
+    <color name="accentSoft">#FFEAF0FF</color>
+    <color name="ok">#FF16A34A</color>
+    <color name="okSoft">#FFE7F7ED</color>
+    <color name="logBg">#FF121826</color>
+    <color name="logInk">#FF9FE6B8</color>
+    <color name="white">#FFFFFFFF</color>
+    <color name="white22">#38FFFFFF</color>
+    <color name="white70">#B3FFFFFF</color>
+</resources>

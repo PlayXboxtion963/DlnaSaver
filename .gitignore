@@ -1,0 +1,11 @@
+.gradle/
+build/
+app/build/
+local.properties
+keystore.properties
+dlnasaver-release.jks
+*.apk
+*.apk.idsig
+.idea/
+*.iml
+.DS_Store

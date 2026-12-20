@@ -1,0 +1,50 @@
+plugins {
+    id 'com.android.application'
+}
+
+// 正式签名从本地 keystore.properties 读取；该文件与密钥库均不入库
+def ksPropsFile = rootProject.file("keystore.properties")
+def ksProps = new java.util.Properties()
+if (ksPropsFile.exists()) ksProps.load(new java.io.FileInputStream(ksPropsFile))
+
+android {
+    namespace 'com.example.dlnasaver'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.example.dlnasaver"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0"
+    }
+
+    signingConfigs {
+        release {
+            if (ksProps.containsKey('storeFile')) {
+                storeFile rootProject.file(ksProps['storeFile'])
+                storePassword ksProps['storePassword']
+                keyAlias ksProps['keyAlias']
+                keyPassword ksProps['keyPassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // 没有本地密钥时退回 debug 签名，保证 clone 后仍可直接构建
+            signingConfig ksProps.containsKey('storeFile')
+                    ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// 纯 Android Framework 实现，无第三方依赖：无需 Cling / AndroidX，可离线编译
+dependencies {
+}

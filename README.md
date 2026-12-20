@@ -1,0 +1,37 @@
+# DlnaSaver
+
+Android 上的 DLNA 接收器：投屏过来不播放，直接把媒体下载到本机。
+
+## 使用
+
+1. 安装 [Release 中的 app-release.apk](../../releases/latest)。
+2. 打开 App 就自动开始接收，不需要点任何按钮。
+3. 手机和本机在同一 WiFi，投放时选择「DLNA 下载器 (机型)」。
+4. 文件保存在 `Download/DLNA-Downloads`，点界面底部「打开下载文件夹」即可查看；历史列表最多 50 条，超出自动剔除最久的记录（不会删除文件）。
+
+会假装播放进度让播放器正常走完流程，实际不解码、不发声。文件名取歌名，支持 mp3 / flac / m4a / mp4 等。
+
+## 构建
+
+JDK 17+、Android SDK 35：
+
+```
+./gradlew :app:assembleDebug
+```
+
+正式签名：在项目根目录放 `keystore.properties`，内容如下，然后 `./gradlew :app:assembleRelease`：
+
+```
+storeFile=dlnasaver-release.jks
+storePassword=***
+keyAlias=dlnasaver
+keyPassword=***
+```
+
+密钥库和 `keystore.properties` 都不入库；没有该文件时 release 构建会退回 debug 签名。
+
+## 已知情况
+
+网易云偶尔提示「DLNA设备已被其他设备占用」，是它自己的发现/超时通用提示，强制停止后重开再选设备即可，不影响下载。
+
+纯 Java + Android Framework 实现，无第三方依赖。
