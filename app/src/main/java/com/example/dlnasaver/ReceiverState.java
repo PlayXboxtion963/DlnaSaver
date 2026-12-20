@@ -60,8 +60,8 @@ public class ReceiverState {
     /** 由 UpnpHttpServer 设置，用于状态变化时向订阅者发送 UPnP 事件。 */
     public volatile Runnable eventSender;
 
-    /** 日志已关闭：界面不再显示运行日志，也避免 SOAP 请求刷屏。 */
-    public void log(String msg) { }
+    /** 日志已关闭：界面不再显示运行日志，也避免 SOAP 请求刷屏。仅保留错误到 logcat 便于排查。 */
+    public void log(String msg) { if (msg != null && msg.startsWith("下载失败")) android.util.Log.e("DLNASaver", msg); }
 
     /** 假装播放的进度：与下载完全无关，只按真实时间 1x 递增。 */
     public long positionMs() {

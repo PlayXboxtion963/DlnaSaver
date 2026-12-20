@@ -122,6 +122,7 @@ public class MainActivity extends Activity {
         // APP 一打开即自动开始接收，无需用户手动点任何按钮
         if (!DlnaReceiverService.isRunning()) {
             askNotificationPermission();
+            askStoragePermission();
             DlnaReceiverService.start(this);
         }
     }
@@ -146,17 +147,30 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Android 9 及以下走文件直写分支，必须动态申请外部存储权限；Android 10+ 用 MediaStore 无需此权限。 */
+    private void askStoragePermission() {
+        if (Build.VERSION.SDK_INT >= 29) return;
+        if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1002);
+        }
+    }
+
     /** 打开 Download/DLNA-Downloads 文件夹；不支持目录 URI 时退回系统下载列表。 */
     private void openDownloadFolder() {
-        try {
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            Uri u = Uri.parse("content://com.android.externalstorage.documents/document/"
-                    + "primary%3A" + Environment.DIRECTORY_DOWNLOADS + "%2FDLNA-Downloads");
-            i.setDataAndType(u, DocumentsContract.Document.MIME_TYPE_DIR);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-            return;
-        } catch (Exception ignored) {}
+        // Android 9 的 DocumentsUI 会对 document/ 形式 URI 调 getRootId 并抛 IllegalArgumentException，
+        // 所以只在 Android 10+ 使用该方式，低版本直接退回系统下载列表。
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                Uri u = Uri.parse("content://com.android.externalstorage.documents/document/"
+                        + "primary%3A" + Environment.DIRECTORY_DOWNLOADS + "%2FDLNA-Downloads");
+                i.setDataAndType(u, DocumentsContract.Document.MIME_TYPE_DIR);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                return;
+            } catch (Exception ignored) {}
+        }
         try {
             startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
