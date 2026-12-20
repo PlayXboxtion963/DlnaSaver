@@ -35,7 +35,7 @@ public class ReceiverState {
     public volatile String currentTitle = "";
     public volatile String transportState = "NO_MEDIA_PRESENT";
     public volatile String transportStatus = "OK";
-    public volatile String friendlyName = "DLNA 下载器";
+    public volatile String friendlyName = "DLNA投屏下载器";
     public volatile String udn = "uuid:00000000-0000-0000-0000-000000000000";
     public volatile int httpPort = 8192;
     /**

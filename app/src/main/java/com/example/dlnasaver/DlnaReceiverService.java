@@ -54,7 +54,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         super.onCreate();
         notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel c = new NotificationChannel(CHANNEL, "DLNA 接收服务",
+            NotificationChannel c = new NotificationChannel(CHANNEL, "DLNA投屏下载器",
                     NotificationManager.IMPORTANCE_LOW);
             c.setDescription("接收投屏并下载媒体文件");
             notificationManager.createNotificationChannel(c);
@@ -62,7 +62,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         state = new ReceiverState();
         state.listener = this;
         state.udn = Util.getUdn(this);
-        state.friendlyName = "DLNA 下载器 (" + Build.MODEL + ")";
+        state.friendlyName = "DLNA投屏下载器 (" + Build.MODEL + ")";
         downloader = new Downloader(this, state);
         httpServer = new UpnpHttpServer(state, downloader);
         ssdp = new Ssdp(state);
@@ -194,7 +194,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
         Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("DLNA 下载器")
+                .setContentTitle("DLNA投屏下载器")
                 .setContentText(text)
                 .setOngoing(true)
                 .setContentIntent(PendingIntent.getActivity(this, 0, open, flags));

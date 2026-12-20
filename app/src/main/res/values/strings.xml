@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">DLNA 下载器</string>
+    <string name="app_name">DLNA投屏下载器</string>
     <string name="start">启动接收</string>
     <string name="stop">停止接收</string>
 </resources>
