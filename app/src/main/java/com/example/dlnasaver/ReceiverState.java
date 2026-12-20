@@ -23,17 +23,27 @@ public class ReceiverState {
 
     /** DIDL 未提供 duration 时的默认曲目时长（4 分钟）。 */
     public static final long DEFAULT_DURATION_MS = 4 * 60 * 1000L;
-    /** 只发 SetAVTransportURI、不发 Play 的控制点，兜底自动进入 PLAYING。 */
-    public static final long AUTO_PLAY_DELAY_MS = 1200L;
+    /**
+     * 只发 SetAVTransportURI、不发 Play 的控制点，兜底自动进入 PLAYING。
+     * 不能太短：网易云在 SetAVTransportURI 后还会先查询状态/订阅，若此时已自作主张
+     * PLAYING 且 CurrentURI 非空，会被判定为「设备已被其他设备占用」。给足正常流程时间。
+     */
+    public static final long AUTO_PLAY_DELAY_MS = 8000L;
     /** 长时间没有任何 SOAP 控制活动（控制点退出/断网）后释放会话。 */
-    public static final long IDLE_RELEASE_MS = 60 * 1000L;
-    /** 新订阅时若距上次 SOAP 活动超过该值，先释放残留会话。 */
-    public static final long SUBSCRIBE_STALE_MS = 8000L;
+    public static final long IDLE_RELEASE_MS = 25 * 1000L;
+    /** 新订阅时若距上次控制动作超过该值，先释放残留会话。 */
+    public static final long SUBSCRIBE_STALE_MS = 5000L;
+    /**
+     * 重新抓设备描述时，只有距上次「控制动作」超过该值才释放残留会话。
+     * 不能无条件释放：控制点会在投屏过程中刷新描述，无条件清空会抹掉正在进行的播放，
+     * 反而让控制点报「设备已被其他设备占用」。
+     */
+    public static final long DESCRIPTION_STALE_MS = 15000L;
 
     public volatile String currentUri = "";
     public volatile String currentMetaData = "";
     public volatile String currentTitle = "";
-    public volatile String transportState = "NO_MEDIA_PRESENT";
+    public volatile String transportState = "STOPPED";
     public volatile String transportStatus = "OK";
     public volatile String friendlyName = "DLNA投屏下载器";
     public volatile String udn = "uuid:00000000-0000-0000-0000-000000000000";
@@ -59,6 +69,8 @@ public class ReceiverState {
     public volatile Listener listener;
     /** 由 UpnpHttpServer 设置，用于状态变化时向订阅者发送 UPnP 事件。 */
     public volatile Runnable eventSender;
+    /** 最近一次状态变化的原因，供 UpnpHttpServer 生成增量 LastChange 事件。 */
+    public volatile String eventKind = "";
 
     /** 日志已关闭：界面不再显示运行日志，也避免 SOAP 请求刷屏。仅保留错误到 logcat 便于排查。 */
     public void log(String msg) { if (msg != null && msg.startsWith("下载失败")) android.util.Log.e("DLNASaver", msg); }
@@ -89,6 +101,7 @@ public class ReceiverState {
         sessionActive = true;
         playStarted = false;
         noteActivity();
+        eventKind = "load";
         setTransportState("STOPPED");
     }
 
@@ -97,24 +110,31 @@ public class ReceiverState {
         if (!sessionActive) return;
         playStarted = true;
         noteActivity();
+        eventKind = "play";
         setTransportState("PLAYING");
     }
 
     /**
      * 一轮播放结束 / Stop / 控制点断开：清空 URI 与元数据，回到空闲。
-     * setTransportState 会触发 LastChange 事件，让控制点立刻知道"播放结束、设备已释放"。
+     * 与真实 MediaRenderer（upmpdcli）抓包对比后确认：停止后 GetMediaInfo 的
+     * CurrentURI/CurrentURIMetaData、GetPositionInfo 的 TrackURI/TrackMetaData、
+     * LastChange 事件里的 AVTransportURI 等**全部为空**，PlayMedium=NONE。
+     * 之前保留上一首歌的元数据，控制点做占用探测时会看到"设备上还有别人的歌"，
+     * 从而弹「DLNA设备已被其他设备占用」。
      */
     public void endPlayback() {
-        if (!sessionActive && "NO_MEDIA_PRESENT".equals(transportState)) return;
+        if (!sessionActive && "STOPPED".equals(transportState)) return;
         sessionActive = false;
         playStarted = false;
         currentUri = "";
         currentMetaData = "";
         currentTitle = "";
+        trackDurationMs = DEFAULT_DURATION_MS;
         anchorMs = 0;
         anchorWallMs = System.currentTimeMillis();
         noteActivity();
-        setTransportState("NO_MEDIA_PRESENT");
+        eventKind = "stop";
+        setTransportState("STOPPED");
     }
 
     /** 新事件订阅：清掉陈旧残留会话，保证初始 LastChange 报的是空闲态。 */
@@ -123,6 +143,18 @@ public class ReceiverState {
             endPlayback();
         }
         noteActivity();
+    }
+
+    /**
+     * 控制点重新 GET description.xml（CyberGarage 每次重连都会做）时调用。
+     * 若上一轮会话已经静默，说明控制点已离开又回来，此时必须释放 PLAYING 残留态与
+     * CurrentURI，否则订阅后的初始 LastChange 会报「正在播放」，被判定为设备被占用。
+     */
+    public void onDescriptionRequest() {
+        // 只在上一轮确实已经静默很久时才清理；进行中的投屏不受影响。
+        if (sessionActive && System.currentTimeMillis() - lastActivityWallMs > DESCRIPTION_STALE_MS) {
+            endPlayback();
+        }
     }
 
     /** 由 UpnpHttpServer 的 1s ticker 调用：推进状态机、在曲目末尾释放设备。 */
@@ -162,6 +194,7 @@ public class ReceiverState {
         long d = trackDurationMs > 0 ? trackDurationMs : DEFAULT_DURATION_MS;
         anchorMs = Math.max(0, Math.min(d, ms));
         anchorWallMs = System.currentTimeMillis();
+        eventKind = "seek";
         Runnable r = eventSender;
         if (r != null) r.run();
     }

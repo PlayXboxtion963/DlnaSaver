@@ -7,6 +7,8 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Build;
@@ -35,6 +37,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
     private Thread httpThread, ssdpThread;
     private WifiManager.MulticastLock multicastLock;
     private PowerManager.WakeLock wakeLock;
+    private MediaSession mediaSession;
     private NotificationManager notificationManager;
     private volatile String lastDownload = "";
     private volatile int lastPercent = 0;
@@ -62,9 +65,10 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         state = new ReceiverState();
         state.listener = this;
         state.udn = Util.getUdn(this);
-        state.friendlyName = "DLNA投屏下载器 (" + Build.MODEL + ")";
+        state.friendlyName = "DLNA投屏下载器";
         downloader = new Downloader(this, state);
-        httpServer = new UpnpHttpServer(state, downloader);
+        httpServer = new UpnpHttpServer(state, downloader,
+                getSharedPreferences("dlnasaver", MODE_PRIVATE));
         ssdp = new Ssdp(state);
     }
 
@@ -93,7 +97,22 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         } catch (Exception e) {
             state.log("获取组播/唤醒锁失败: " + e);
         }
-        startForeground(NOTIFICATION_ID, notification("正在启动…", -1));
+        // 真我/OPlus 的 Hans 冻结器会在 App 进后台 3 秒后冻结进程（连前台服务也冻），
+        // 冻结后 SSDP 停止广播、控制点重新发现设备就报「已被其他设备占用」。
+        // 挂一个活跃的媒体会话，让系统把它当作"正在播放的媒体应用"豁免后台冻结。
+        try {
+            mediaSession = new MediaSession(this, "DLNASaver");
+            mediaSession.setPlaybackState(new PlaybackState.Builder()
+                    .setState(PlaybackState.STATE_PLAYING, 0, 1f)
+                    .build());
+            mediaSession.setActive(true);
+        } catch (Exception ignored) {}
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, notification("正在启动…", -1),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+        } else {
+            startForeground(NOTIFICATION_ID, notification("正在启动…", -1));
+        }
         httpThread = new Thread(httpServer, "upnp-http");
         httpThread.start();
         ssdpThread = new Thread(ssdp, "ssdp");
@@ -108,6 +127,10 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         if (ssdp != null) ssdp.stop();
         if (httpServer != null) httpServer.stop();
         if (downloader != null) downloader.shutdown();
+        if (mediaSession != null) {
+            try { mediaSession.setActive(false); mediaSession.release(); } catch (Exception ignored) {}
+            mediaSession = null;
+        }
         if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         state.eventSender = null;
@@ -197,8 +220,36 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
                 .setContentTitle("DLNA投屏下载器")
                 .setContentText(text)
                 .setOngoing(true)
+                .setShowWhen(false)
                 .setContentIntent(PendingIntent.getActivity(this, 0, open, flags));
         if (progress >= 0) b.setProgress(100, progress, false);
+        String chip = progress >= 0 ? progress + "%"
+                : text.contains("已保存") ? "已保存"
+                : text.contains("失败") ? "失败" : "接收中";
+        applyLiveUpdate(b, chip);
         return b.build();
+    }
+
+    /**
+     * Android 16 (API 36) 起的「实时动态 / Live Updates」：符合条件的持续通知
+     * 会被系统提升为状态栏胶囊（status chip）、通知栏与锁屏顶部的常驻卡片。
+     * 本工程 compileSdk 35，用反射调用 36+ 的 API；低版本或不支持的设备自动降级为普通通知。
+     * 必要条件（清单权限、ongoing、contentTitle、标准样式、渠道非 MIN）均已满足。
+     */
+    private void applyLiveUpdate(Notification.Builder b, String chip) {
+        if (Build.VERSION.SDK_INT < 36) return;
+        try {
+            Notification.Builder.class
+                    .getMethod("setRequestPromotedOngoing", boolean.class).invoke(b, true);
+        } catch (Throwable t) {
+            // 少数实现只认 extra；getExtras() 返回内部 Bundle 引用，不会覆盖进度字段
+            try {
+                b.getExtras().putBoolean("android.requestPromotedOngoing", true);
+            } catch (Throwable ignored) {}
+        }
+        try {
+            Notification.Builder.class
+                    .getMethod("setShortCriticalText", String.class).invoke(b, chip);
+        } catch (Throwable ignored) {}
     }
 }

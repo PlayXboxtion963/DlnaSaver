@@ -46,7 +46,7 @@ public class MainActivity extends Activity {
     /** 下载历史最多保留的条数，超出后自动剔除最久的记录（只影响列表，不删除已下载文件）。 */
     private static final int MAX_HISTORY = 50;
 
-    private TextView tvBadge, tvStatus, tvPercent, tvDownloadName, tvEmpty;
+    private TextView tvBadge, tvPercent, tvDownloadName, tvEmpty;
     private ProgressBar progressBar;
     private Button btnFolder;
     private ListView listFiles;
@@ -106,8 +106,8 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        setupStatusBar();
         tvBadge = findViewById(R.id.tvBadge);
-        tvStatus = findViewById(R.id.tvStatus);
         tvPercent = findViewById(R.id.tvPercent);
         tvDownloadName = findViewById(R.id.tvDownloadName);
         tvEmpty = findViewById(R.id.tvEmpty);
@@ -152,13 +152,33 @@ public class MainActivity extends Activity {
     private void applyStatus(Intent i) {
         boolean on = i != null ? i.getBooleanExtra("running", false) : DlnaReceiverService.isRunning();
         tvBadge.setText(on ? "●  运行中" : "○  未启动");
-        tvStatus.setText(on ? "正在接收" : "未启动");
         if (i == null) return;
         int pct = i.getIntExtra("percent", 0);
         progressBar.setProgress(pct);
         tvPercent.setText(pct + "%");
         String last = i.getStringExtra("last");
         tvDownloadName.setText(last == null || last.isEmpty() ? "等待投屏…" : last);
+    }
+
+    /** 状态栏透明、渐变延伸到底；顶部间距用系统 inset，自动适配不同状态栏高度与刘海。 */
+    private void setupStatusBar() {
+        // 部分 OEM（如 MIUI）会自行给状态栏染色，代码里再置一次确保渐变能透上来
+        getWindow().setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        final View header = findViewById(R.id.header);
+        final int baseTop = header.getPaddingTop();
+        header.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = insets.getSystemWindowInsetTop();
+            if (top <= 0) {
+                int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+                if (id > 0) top = getResources().getDimensionPixelSize(id);
+            }
+            v.setPadding(v.getPaddingLeft(), baseTop + top,
+                    v.getPaddingRight(), v.getPaddingBottom());
+            return insets;
+        });
+        header.requestApplyInsets();
     }
 
     private void askNotificationPermission() {

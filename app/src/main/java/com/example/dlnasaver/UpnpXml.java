@@ -5,6 +5,21 @@ public final class UpnpXml {
     private UpnpXml() {}
 
     private static final String XML_HEAD = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n";
+    /** 与真实 MediaRenderer(upmpdcli) 的 GetProtocolInfo Sink 逐项一致：纯音频渲染器。 */
+    public static final String SINK_PROTOCOLS =
+            "http-get:*:audio/L16:DLNA.ORG_PN=LPCM,http-get:*:application/flac:*,http-get:*:application/x-flac:*,"
+                    + "http-get:*:application/ogg:*,http-get:*:application/vnd.apple.mpegurl:*,"
+                    + "http-get:*:application/x-mpegurl:*,http-get:*:audio/flac:*,http-get:*:audio/x-flac:*,"
+                    + "http-get:*:audio/aac:*,http-get:*:audio/x-aiff:*,http-get:*:audio/aif:*,http-get:*:audio/aiff:*,"
+                    + "http-get:*:audio/dff:*,http-get:*:audio/x-dff:*,http-get:*:audio/dsd:*,http-get:*:audio/x-dsd:*,"
+                    + "http-get:*:audio/dsf:*,http-get:*:audio/x-dsf:*,http-get:*:audio/m4a:*,http-get:*:audio/x-m4a:*,"
+                    + "http-get:*:audio/matroska:*,http-get:*:audio/x-matroska:*,http-get:*:audio/mp1:*,"
+                    + "http-get:*:audio/mp3:*,http-get:*:audio/mp4:*,http-get:*:audio/mpeg:*,http-get:*:audio/x-mpeg:*,"
+                    + "http-get:*:audio/ogg:*,http-get:*:audio/vorbis:*,http-get:*:audio/x-ape:*,http-get:*:audio/ape:*,"
+                    + "http-get:*:audio/x-monkeys-audio:*,http-get:*:audio/wav:*,http-get:*:audio/x-wav:*,"
+                    + "http-get:*:audio/wave:*,http-get:*:audio/x-ms-wma:*,http-get:*:audio/x-ogg:*,"
+                    + "http-get:*:audio/x-scpls:*,http-get:*:audio/x-vorbis+ogg:*,http-get:*:audio/x-vorbis:*,"
+                    + "http-get:*:audio/x-wavpack:*,http-get:*:video/mp4:*";
     public static final String AVT = "urn:schemas-upnp-org:service:AVTransport:1";
     public static final String CM = "urn:schemas-upnp-org:service:ConnectionManager:1";
     public static final String RC = "urn:schemas-upnp-org:service:RenderingControl:1";
@@ -13,7 +28,7 @@ public final class UpnpXml {
         String base = "http://" + ip + ":" + st.httpPort;
         return XML_HEAD
                 + "<root xmlns=\"urn:schemas-upnp-org:device-1-0\" xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">"
-                + "<specVersion><major>1</major><minor>0</minor></specVersion>"
+                + "<specVersion><major>1</major><minor>1</minor></specVersion>"
                 + "<URLBase>" + base + "</URLBase>"
                 + "<device>"
                 + "<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>"
@@ -52,7 +67,7 @@ public final class UpnpXml {
     private static String scpd(String serviceType, boolean av, boolean cm) {
         StringBuilder sb = new StringBuilder(XML_HEAD)
                 .append("<scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">")
-                .append("<specVersion><major>1</major><minor>0</minor></specVersion>")
+                .append("<specVersion><major>1</major><minor>1</minor></specVersion>")
                 .append("<actionList>");
         if (av) {
             action(sb, "SetAVTransportURI", "InstanceID", "in", "A_ARG_TYPE_InstanceID",
@@ -164,7 +179,9 @@ public final class UpnpXml {
     }
 
     private static void stateVar(StringBuilder sb, String name, String type, String[] allowed) {
-        sb.append("<stateVariable sendEvents=\"").append(name.equals("LastChange") ? "yes" : "no")
+        boolean events = name.equals("LastChange") || name.equals("SourceProtocolInfo")
+                || name.equals("SinkProtocolInfo") || name.equals("CurrentConnectionIDs");
+        sb.append("<stateVariable sendEvents=\"").append(events ? "yes" : "no")
                 .append("\"><name>").append(name).append("</name><dataType>").append(type).append("</dataType>");
         if (allowed != null) {
             sb.append("<allowedValueList>");
@@ -191,24 +208,104 @@ public final class UpnpXml {
                 + "</UPnPError></detail></s:Fault></s:Body></s:Envelope>";
     }
 
-    public static String lastChangeEvent(ReceiverState st) {
+    /** 按订阅的服务返回正确的 GENA 事件；控制点会分别订阅 AVTransport / RenderingControl / ConnectionManager。 */
+    public static String eventFor(String service, ReceiverState st) {
+        if ("RC".equals(service)) return renderingControlEvent();
+        if ("CM".equals(service)) return connectionManagerEvent();
+        return lastChangeInitial(st);
+    }
+
+    /**
+     * 增量 LastChange 事件。真实 DMR(upmpdcli) 抓包确认：只在状态变化时发变化的那几个变量，
+     * 且命名空间是 urn:schemas-upnp-org:metadata-1-0/AVT_RCS；
+     * 不会每次把全套变量（含空的 AVTransportURI / TrackMetaData）重发一遍。
+     * 返回 null 表示该次无需发送事件。
+     */
+    public static String deltaEvent(String kind, ReceiverState st) {
+        String body;
+        switch (kind == null ? "" : kind) {
+            case "load":
+                body = "<AVTransportURI val=\"" + Util.xmlEscape(st.currentUri) + "\"/>"
+                        + "<CurrentTrackURI val=\"" + Util.xmlEscape(st.currentUri) + "\"/>";
+                break;
+            case "play": {
+                String dur = Util.formatHms(st.trackDurationMs);
+                body = "<PlaybackStorageMedium val=\"HDD\"/>"
+                        + "<TransportState val=\"PLAYING\"/>"
+                        + "<CurrentTransportActions val=\"Next,Previous,Pause,Stop,Seek\"/>"
+                        + "<CurrentMediaDuration val=\"" + dur + "\"/>"
+                        + "<CurrentTrackDuration val=\"" + dur + "\"/>";
+                break;
+            }
+            case "stop":
+                body = "<TransportState val=\"STOPPED\"/>"
+                        + "<CurrentTransportActions val=\"Next,Previous,Play\"/>"
+                        + "<PlaybackStorageMedium val=\"NONE\"/>"
+                        + "<AVTransportURI val=\"\"/><CurrentTrackURI val=\"\"/>";
+                break;
+            case "seek":
+                body = "<RelativeTimePosition val=\"" + Util.formatHms(st.positionMs()) + "\"/>";
+                break;
+            default:
+                return null; // tick 等无需事件：upmpdcli 不周期广播
+        }
+        String evt = "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/AVT_RCS\">"
+                + "<InstanceID val=\"0\">" + body + "</InstanceID></Event>";
+        return XML_HEAD + "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">"
+                + "<e:property><LastChange>" + Util.xmlEscape(evt)
+                + "</LastChange></e:property></e:propertyset>";
+    }
+
+    /** RenderingControl 的 LastChange：音量/静音，命名空间是 RCS/ 而不是 AVT/。 */
+    private static String renderingControlEvent() {
+        String evt = "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/RCS/\">"
+                + "<InstanceID val=\"0\">"
+                + "<Volume val=\"50\" channel=\"Master\"/>"
+                + "<Mute val=\"0\" channel=\"Master\"/>"
+                + "</InstanceID></Event>";
+        return XML_HEAD + "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">"
+                + "<e:property><LastChange>" + Util.xmlEscape(evt)
+                + "</LastChange></e:property></e:propertyset>";
+    }
+
+    /** ConnectionManager 的三个事件化状态变量（不是 LastChange）。 */
+    private static String connectionManagerEvent() {
+        return XML_HEAD + "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">"
+                + "<e:property><SourceProtocolInfo></SourceProtocolInfo></e:property>"
+                + "<e:property><SinkProtocolInfo>" + Util.xmlEscape(SINK_PROTOCOLS)
+                + "</SinkProtocolInfo></e:property>"
+                + "<e:property><CurrentConnectionIDs>0</CurrentConnectionIDs></e:property>"
+                + "</e:propertyset>";
+    }
+
+    /** 订阅时的初始 LastChange：与 upmpdcli 抓包逐项一致（AVT_RCS 命名空间、无 URI 变量）。 */
+    public static String lastChangeInitial(ReceiverState st) {
         boolean active = st.isSessionActive();
         String dur = active ? Util.formatHms(st.trackDurationMs) : "00:00:00";
         String pos = Util.formatHms(st.positionMs());
-        String meta = Util.xmlEscape(st.currentMetaData);
-        String uri = Util.xmlEscape(st.currentUri);
-        String evt = "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/AVT/\">"
+        String actions = active ? "Next,Previous,Pause,Stop,Seek" : "Next,Previous,Play";
+        String evt = "<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/AVT_RCS\">"
                 + "<InstanceID val=\"0\">"
-                + "<TransportState val=\"" + st.transportState + "\"/>"
-                + "<TransportStatus val=\"" + st.transportStatus + "\"/>"
-                + "<CurrentURI val=\"" + uri + "\"/>"
-                + "<CurrentURIMetaData val=\"" + meta + "\"/>"
-                + "<CurrentTrack val=\"" + (active ? "1" : "0") + "\"/>"
-                + "<CurrentTrackDuration val=\"" + dur + "\"/>"
-                + "<CurrentTrackURI val=\"" + uri + "\"/>"
-                + "<CurrentTrackMetaData val=\"" + meta + "\"/>"
-                + "<RelativeTimePosition val=\"" + pos + "\"/>"
+                + "<CurrentRecordQualityMode val=\"NOT_IMPLEMENTED\"/>"
+                + "<CurrentPlayMode val=\"NORMAL\"/>"
+                + "<RecordStorageMedium val=\"NOT_IMPLEMENTED\"/>"
+                + "<PlaybackStorageMedium val=\"" + (active ? "HDD" : "NONE") + "\"/>"
+                + "<PossibleRecordStorageMedia val=\"NOT_IMPLEMENTED\"/>"
+                + "<PossiblePlaybackStorageMedia val=\"HDD,NETWORK\"/>"
                 + "<AbsoluteTimePosition val=\"" + pos + "\"/>"
+                + "<TransportState val=\"" + st.transportState + "\"/>"
+                + "<PossibleRecordQualityModes val=\"NOT_IMPLEMENTED\"/>"
+                + "<RecordMediumWriteStatus val=\"NOT_IMPLEMENTED\"/>"
+                + "<CurrentTransportActions val=\"" + actions + "\"/>"
+                + "<RelativeCounterPosition val=\"0\"/>"
+                + "<TransportStatus val=\"" + st.transportStatus + "\"/>"
+                + "<TransportPlaySpeed val=\"1\"/>"
+                + "<CurrentTrack val=\"1\"/>"
+                + "<CurrentMediaDuration val=\"" + dur + "\"/>"
+                + "<NumberOfTracks val=\"1\"/>"
+                + "<CurrentTrackDuration val=\"" + dur + "\"/>"
+                + "<AbsoluteCounterPosition val=\"0\"/>"
+                + "<RelativeTimePosition val=\"" + pos + "\"/>"
                 + "</InstanceID></Event>";
         return XML_HEAD + "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">"
                 + "<e:property><LastChange>" + Util.xmlEscape(evt)

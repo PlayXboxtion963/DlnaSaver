@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -28,7 +29,14 @@ public final class Util {
         return u;
     }
 
-    /** 取得局域网 IPv4 地址（每次调用重新读取，便于应对 WiFi 切换）。 */
+    /**
+     * 取用于 SSDP LOCATION / URLBase 的局域网 IPv4（每次调用重新读取，便于应对 WiFi 切换）。
+     *
+     * 必须只取真正的 WLAN/以太网地址：手机上常有 VPN 虚拟网关（如 vgate0 172.30.240.28/32），
+     * 若被选中，LOCATION 会指向一个其他设备不可达的地址，控制点（网易云）就会
+     * 一律报「DLNA 设备已被其他设备占用」。因此排除隧道/虚拟接口与 /32 点对点地址，
+     * 且优先返回 wlan/eth 上的地址。
+     */
     public static String getLocalIpv4() {
         String fallback = null;
         try {
@@ -37,22 +45,36 @@ public final class Util {
                 NetworkInterface ni = nis.nextElement();
                 if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
                 String name = ni.getName();
-                if (name != null && (name.startsWith("tun") || name.startsWith("ppp")
-                        || name.startsWith("rmnet") || name.startsWith("ccmni"))) continue;
-                Enumeration<InetAddress> addrs = ni.getInetAddresses();
-                while (addrs.hasMoreElements()) {
-                    InetAddress a = addrs.nextElement();
+                if (name == null) continue;
+                String n = name.toLowerCase(Locale.US);
+                if (isTunnelOrVirtual(n)) continue;
+                boolean preferred = n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("wlp");
+                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    InetAddress a = ia.getAddress();
                     if (!(a instanceof Inet4Address) || a.isLoopbackAddress()
                             || a.isLinkLocalAddress()) continue;
+                    short prefix = ia.getNetworkPrefixLength();
+                    // /32（或非法前缀）是点对点隧道地址，局域网内不可达
+                    if (prefix < 8 || prefix > 30) continue;
                     String ip = a.getHostAddress();
-                    if (ip == null) continue;
+                    if (ip == null || !isPrivate(ip)) continue;
+                    if (preferred) return ip;
                     if (fallback == null) fallback = ip;
-                    if (ip.startsWith("192.168.") || ip.startsWith("10.")
-                            || isPrivate172(ip)) return ip;
                 }
             }
         } catch (Exception ignored) {}
         return fallback == null ? "127.0.0.1" : fallback;
+    }
+
+    private static boolean isTunnelOrVirtual(String n) {
+        String[] bad = {"tun", "ppp", "rmnet", "ccmni", "vgate", "ifb", "dummy", "sit",
+                "gre", "ip6tnl", "vti", "ovnet", "p2p", "wifi-aware", "erspan", "gretap"};
+        for (String b : bad) if (n.startsWith(b)) return true;
+        return false;
+    }
+
+    private static boolean isPrivate(String ip) {
+        return ip.startsWith("192.168.") || ip.startsWith("10.") || isPrivate172(ip);
     }
 
     private static boolean isPrivate172(String ip) {
@@ -185,7 +207,8 @@ public final class Util {
     /** UPnP 时间格式 HH:MM:SS。 */
     public static String formatHms(long ms) {
         long t = Math.max(0, ms) / 1000;
-        return String.format(Locale.US, "%02d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60);
+        // upmpdcli 用 H:MM:SS（小时无前导零），DIDL 之外的响应一律对齐该格式
+        return String.format(Locale.US, "%d:%02d:%02d", t / 3600, (t % 3600) / 60, t % 60);
     }
 
     /** 从 Content-Disposition 里取文件名。 */

@@ -14,7 +14,7 @@ public class Ssdp implements Runnable {
 
     private static final String GROUP = "239.255.255.250";
     private static final int PORT = 1900;
-    private static final String SERVER = "Linux/5.10 UPnP/1.0 DLNADOC/1.50 DLNASaver/1.0";
+    private static final String SERVER = "Linux/5.10 UPnP/1.1 DLNADOC/1.50 DLNASaver/1.2";
 
     private final ReceiverState state;
     private final Random random = new Random();
@@ -52,22 +52,24 @@ public class Ssdp implements Runnable {
             socket.setTimeToLive(4);
             socket.setSoTimeout(2000);
             state.log("SSDP 已启动 (UDP 1900, 组播 " + GROUP + ")");
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < 5; i++) {
                 notifyAll("ssdp:alive");
-                try { Thread.sleep(300); } catch (InterruptedException e) { break; }
+                try { Thread.sleep(500); } catch (InterruptedException e) { break; }
             }
             byte[] buf = new byte[4096];
             long lastAlive = System.currentTimeMillis();
             while (running) {
+                // 周期 alive 必须在每轮循环开头检查：局域网组播繁忙时 receive() 几乎不会
+                // 触发 SocketTimeoutException，只在超时分支里判断会导致 alive 永不发送、
+                // 控制点缓存过期后设备从列表消失。
+                if (System.currentTimeMillis() - lastAlive >= 10000) {
+                    notifyAll("ssdp:alive");
+                    lastAlive = System.currentTimeMillis();
+                }
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
                 try {
                     socket.receive(p);
                 } catch (SocketTimeoutException e) {
-                    // 周期性 alive：让控制点（尤其 CyberGarage 缓存有缺陷的网易云）持续刷新设备
-                    if (System.currentTimeMillis() - lastAlive >= 30000) {
-                        notifyAll("ssdp:alive");
-                        lastAlive = System.currentTimeMillis();
-                    }
                     continue;
                 } catch (IOException e) {
                     if (running) state.log("SSDP 接收异常: " + e.getMessage());
@@ -101,7 +103,7 @@ public class Ssdp implements Runnable {
         for (String nt : list) {
             String usn = usn(nt);
             String resp = "HTTP/1.1 200 OK\r\n"
-                    + "CACHE-CONTROL: max-age=300\r\n"
+                    + "CACHE-CONTROL: max-age=90\r\n"
                     + "DATE: " + Util.httpDate() + "\r\n"
                     + "EXT:\r\n"
                     + "LOCATION: " + location + "\r\n"
@@ -125,7 +127,7 @@ public class Ssdp implements Runnable {
         for (String nt : targets()) {
             String notify = "NOTIFY * HTTP/1.1\r\n"
                     + "HOST: " + GROUP + ":" + PORT + "\r\n"
-                    + "CACHE-CONTROL: max-age=300\r\n"
+                    + "CACHE-CONTROL: max-age=90\r\n"
                     + ("ssdp:alive".equals(nts) ? "LOCATION: " + location + "\r\n" : "")
                     + "SERVER: " + SERVER + "\r\n"
                     + "NT: " + nt + "\r\n"
