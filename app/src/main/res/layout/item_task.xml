@@ -31,6 +31,18 @@
             android:textSize="12sp"
             android:textStyle="bold"
             android:textColor="@color/accent" />
+
+        <TextView
+            android:id="@+id/btnCancelTask"
+            android:layout_width="26dp"
+            android:layout_height="26dp"
+            android:layout_marginLeft="8dp"
+            android:gravity="center"
+            android:text="✕"
+            android:textSize="14sp"
+            android:textColor="@color/ink3"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="取消下载" />
     </LinearLayout>
 
     <ProgressBar
@@ -42,4 +54,13 @@
         android:max="100"
         android:progress="0"
         android:progressDrawable="@drawable/progress_bar" />
+
+    <TextView
+        android:id="@+id/tvTaskSpeed"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:singleLine="true"
+        android:textSize="10sp"
+        android:textColor="@color/ink3" />
 </LinearLayout>

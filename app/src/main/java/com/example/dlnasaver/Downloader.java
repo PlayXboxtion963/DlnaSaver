@@ -23,8 +23,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -45,6 +47,10 @@ public class Downloader {
     private final Set<String> handled = Collections.synchronizedSet(new HashSet<String>());
     /** 每个下载任务的唯一 id，随 start/progress/done/error 一起上报，界面才能分行显示。 */
     private final AtomicLong taskSeq = new AtomicLong();
+    /** 任务 id → 正在执行的 Future，取消时据此中断线程。 */
+    private final ConcurrentHashMap<Long, Future<?>> running = new ConcurrentHashMap<>();
+    /** 被用户取消的任务 id 集合；stream 每读一块检查一次，命中即中止并删除临时文件。 */
+    private final Set<Long> cancelled = Collections.synchronizedSet(new HashSet<Long>());
 
     public Downloader(Context ctx, ReceiverState state) {
         this.ctx = ctx.getApplicationContext();
@@ -75,19 +81,41 @@ public class Downloader {
             if (q > 0) p = p.substring(0, q);
             hint = p.substring(p.lastIndexOf('/') + 1);
         }
-        emit(id, "queued", hint, 0, 0, "");
-        pool.execute(() -> {
+        emit(id, "queued", hint, 0, 0, "", 0);
+        Future<?> f = pool.submit(() -> {
             String display = title;
             try {
                 display = download(id, url, title, tags);
             } catch (Exception e) {
-                state.log("下载失败: " + e);
-                emit(id, "error", display == null ? "媒体" : display, 0, 0, "");
+                if (cancelled.contains(id)) {
+                    // 取消则删除残留的 .part，避免占用空间；下次重新推送从头下载
+                    try {
+                        File parts = new File(ctx.getExternalFilesDir(null), "parts");
+                        File tmp = new File(parts, Integer.toHexString(url.hashCode()) + ".part");
+                        if (tmp.exists()) tmp.delete();
+                    } catch (Exception ignored) {}
+                    state.log("已取消下载: " + (display == null ? "媒体" : display));
+                    emit(id, "cancelled", display == null ? "媒体" : display, 0, 0, "", 0);
+                } else {
+                    state.log("下载失败: " + e);
+                    emit(id, "error", display == null ? "媒体" : display, 0, 0, "", 0);
+                }
                 synchronized (inFlight) { handled.remove(url); } // 允许下次推送重试
             } finally {
                 inFlight.remove(url);
+                running.remove(id);
+                cancelled.remove(id);
             }
         });
+        running.put(id, f);
+    }
+
+    /** 取消指定任务：中断下载线程，循环里检查 cancelled 标志后停止并清理临时文件。 */
+    public void cancel(long id) {
+        if (cancelled.add(id)) {
+            Future<?> f = running.get(id);
+            if (f != null) f.cancel(true);
+        }
     }
 
     public void shutdown() { pool.shutdownNow(); }
@@ -116,7 +144,7 @@ public class Downloader {
             long len = conn.getContentLengthLong();
             long total = resume + (len > 0 ? len : 0);
             state.log("开始下载: " + display + (append ? " (断点续传 " + Util.humanSize(resume) + ")" : ""));
-            emit(id, "start", display, 0, 0, "");
+            emit(id, "start", display, 0, 0, "", 0);
             stream(id, conn.getInputStream(), new FileOutputStream(tmp, append), display, resume, total);
             conn.disconnect();
         }
@@ -127,7 +155,7 @@ public class Downloader {
         if (!tmp.delete()) tmp.deleteOnExit();
         state.log("已保存: " + pub.name + " (" + Util.humanSize(size) + ") → Download/" + SUBDIR);
         // 用真实落盘名（重名时系统会自动加 (1)/(2) 后缀），界面才能正确关联到这个文件
-        emit(id, "done", pub.name, 100, size, pub.uri == null ? "" : pub.uri.toString());
+        emit(id, "done", pub.name, 100, size, pub.uri == null ? "" : pub.uri.toString(), 0);
         return pub.name;
     }
 
@@ -138,17 +166,29 @@ public class Downloader {
             byte[] buf = new byte[16 * 1024];
             long lastEmit = 0;
             int lastPct = -1;
+            // 速度滑动窗口：累计一段时间内的字节数 / 时间差，避免单块抖动
+            long speedBytes = 0;
+            long speedTime = System.currentTimeMillis();
+            long speed = 0;
             int n;
             while ((n = i.read(buf)) != -1) {
+                if (cancelled.contains(id)) throw new InterruptedException("cancelled");
                 o.write(buf, 0, n);
                 written += n;
+                speedBytes += n;
                 // 过程中封顶 99%，100% 只在 download() 确认发布成功后发出；
                 // 未知长度时按已下载字节给出平滑的近似百分比，避免进度条停在 0
                 int pct = total > 0 ? (int) Math.min(99, written * 100 / total)
                         : (int) Math.min(99, written / (512 * 1024));
                 long now = System.currentTimeMillis();
+                long elapsed = now - speedTime;
+                if (elapsed >= 500) {
+                    speed = speedBytes * 1000L / elapsed;
+                    speedBytes = 0;
+                    speedTime = now;
+                }
                 if (now - lastEmit > 400 && pct != lastPct) {
-                    emit(id, "progress", display, pct, written, "");
+                    emit(id, "progress", display, pct, written, "", speed);
                     lastEmit = now;
                     lastPct = pct;
                 }
@@ -174,18 +214,24 @@ public class Downloader {
         }
         if (segments.isEmpty()) throw new Exception("m3u8 播放列表中没有分片");
         state.log("HLS 播放列表: " + segments.size() + " 个分片，合并为 .ts");
-        emit(id, "start", display, 0, 0, "");
+        emit(id, "start", display, 0, 0, "", 0);
+        long hlsSpeed = 0;
         try (FileOutputStream out = new FileOutputStream(tmp, false)) {
             for (int i = 0; i < segments.size(); i++) {
+                if (cancelled.contains(id)) throw new InterruptedException("cancelled");
                 HttpURLConnection c = open(segments.get(i), 0);
+                long before = tmp.length();
+                long t0 = System.currentTimeMillis();
                 try (InputStream in = c.getInputStream()) {
                     byte[] buf = new byte[16 * 1024];
                     int n;
                     while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
                 }
+                long elapsed = System.currentTimeMillis() - t0;
+                if (elapsed > 0) hlsSpeed = (tmp.length() - before) * 1000L / elapsed;
                 c.disconnect();
                 int pct = (i + 1) * 100 / segments.size();
-                emit(id, "progress", display, pct, tmp.length(), "");
+                emit(id, "progress", display, pct, tmp.length(), "", hlsSpeed);
             }
             out.flush();
         }
@@ -347,8 +393,8 @@ public class Downloader {
         return p.endsWith(".m3u8") || p.contains(".m3u8?");
     }
 
-    private void emit(long id, String action, String name, int pct, long size, String uri) {
+    private void emit(long id, String action, String name, int pct, long size, String uri, long speed) {
         ReceiverState.Listener l = state.listener;
-        if (l != null) l.onDownload(id, action, name, pct, size, uri);
+        if (l != null) l.onDownload(id, action, name, pct, size, uri, speed);
     }
 }

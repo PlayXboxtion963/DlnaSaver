@@ -12,6 +12,8 @@
     <!-- Android 16+ 实时动态（Live Updates）：状态栏胶囊 + 通知置顶。低版本系统忽略此权限 -->
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 后台保活：请求加入电池优化白名单（忽略电池优化），避免切歌批量下载时被系统冻结 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 

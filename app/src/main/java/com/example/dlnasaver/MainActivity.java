@@ -2,7 +2,9 @@ package com.example.dlnasaver;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.Dialog;
 import android.app.DownloadManager;
+import android.app.NotificationManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -11,16 +13,24 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.ImageView;
@@ -47,6 +57,7 @@ public class MainActivity extends Activity {
 
     /** 下载历史最多保留的条数，超出后自动剔除最久的记录（只影响列表，不删除已下载文件）。 */
     private static final int MAX_HISTORY = 50;
+    private static final int REQ_BATTERY = 1003;
 
     private TextView tvBadge, tvTaskTitle, tvTaskCount, tvTaskEmpty, tvEmpty;
     private LinearLayout taskContainer;
@@ -61,6 +72,7 @@ public class MainActivity extends Activity {
     private final Map<String, TrackInfo> trackInfo = new HashMap<>();
     private final Set<String> loading = new HashSet<>();
     private final ExecutorService infoPool = Executors.newFixedThreadPool(2);
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private static class TrackInfo {
         final String artist, album;
@@ -75,7 +87,9 @@ public class MainActivity extends Activity {
         String name;
         int percent;
         boolean waiting;
-        TaskRow(View view) { this.view = view; name = ""; percent = 0; waiting = false; }
+        long speed;
+        long id;
+        TaskRow(View view) { this.view = view; name = ""; percent = 0; waiting = false; speed = 0; id = -1; }
     }
 
     private static class FileItem {
@@ -99,20 +113,24 @@ public class MainActivity extends Activity {
                 if (id < 0) id = ((long) nameKeyOf(i.getStringExtra("name")).hashCode()) & 0x7fffffffL;
                 String action = i.getStringExtra("action");
                 String name = i.getStringExtra("name");
+                long speed = i.getLongExtra("speed", 0);
                 if ("done".equals(action)) {
                     // 完成时必须显式置满，否则进度条会停在最后一次 progress（常见 82%~99%）
-                    upsertTask(id, name, 100, false);
+                    upsertTask(id, name, 100, false, 0);
                     removeTask(id);
                     addFile(name, i.getLongExtra("size", 0), i.getStringExtra("uri"));
                     Toast.makeText(MainActivity.this, "已保存: " + name, Toast.LENGTH_SHORT).show();
                 } else if ("error".equals(action)) {
                     removeTask(id);
                     Toast.makeText(MainActivity.this, "下载失败: " + name, Toast.LENGTH_SHORT).show();
+                } else if ("cancelled".equals(action)) {
+                    // 提示已在点击小叉时即时弹出，这里只幂等移除任务行，避免重复 Toast
+                    removeTask(id);
                 } else if ("queued".equals(action)) {
                     // 排队中的任务也占一行，显示「排队中」，不占用别人的进度条
-                    upsertTask(id, name, 0, true);
+                    upsertTask(id, name, 0, true, 0);
                 } else {
-                    upsertTask(id, name, i.getIntExtra("percent", 0), false);
+                    upsertTask(id, name, i.getIntExtra("percent", 0), false, speed);
                 }
             }
         }
@@ -165,11 +183,17 @@ public class MainActivity extends Activity {
             askStoragePermission();
             DlnaReceiverService.start(this);
         }
+        // 点状态徽章可随时重新唤起后台 / 流体云权限引导
+        tvBadge.setOnClickListener(v -> guidePermissions());
+        // 启动后延迟检查后台与流体云权限，避开通知权限对话框；已开启的不会重复打扰
+        mainHandler.postDelayed(this::guidePermissions, 900);
     }
 
     private void applyStatus(Intent i) {
         boolean on = i != null ? i.getBooleanExtra("running", false) : DlnaReceiverService.isRunning();
-        tvBadge.setText(on ? "●  运行中" : "○  未启动");
+        tvBadge.setText(on ? "运行中" : "未启动");
+        tvBadge.setCompoundDrawablesWithIntrinsicBounds(
+                on ? R.drawable.ic_led_on : R.drawable.ic_led_off, 0, 0, 0);
         if (i == null || statusRestored || !activeTasks.isEmpty()) return;
         // Activity 重建时从服务的状态快照恢复正在下载的任务；之后靠各自的进度广播增量更新
         ArrayList<Bundle> snap = i.getParcelableArrayListExtra("tasks");
@@ -181,8 +205,8 @@ public class MainActivity extends Activity {
 
     private static String nameKeyOf(String s) { return s == null ? "" : s; }
 
-    /** 新增或刷新某一行，只更新该任务的文本与进度条。 */
-    private void upsertTask(long id, String name, int pct, boolean waiting) {
+    /** 新增或刷新某一行，只更新该任务的文本、速度与进度条。 */
+    private void upsertTask(long id, String name, int pct, boolean waiting, long speed) {
         TaskRow r = activeTasks.get(id);
         if (r == null) {
             View v = LayoutInflater.from(this).inflate(R.layout.item_task, taskContainer, false);
@@ -190,14 +214,26 @@ public class MainActivity extends Activity {
             activeTasks.put(id, r);
             taskContainer.addView(v);
         }
+        r.id = id;
         if (name != null && !name.isEmpty()) r.name = name;
         r.percent = pct;
         r.waiting = waiting;
+        r.speed = speed;
         ((TextView) r.view.findViewById(R.id.tvTaskName))
                 .setText(r.name.isEmpty() ? "媒体" : r.name);
         ((TextView) r.view.findViewById(R.id.tvTaskPercent))
                 .setText(waiting ? "排队中" : pct + "%");
         ((ProgressBar) r.view.findViewById(R.id.taskProgress)).setProgress(waiting ? 0 : pct);
+        String speedText = waiting ? "等待下载" : Util.humanSpeed(speed);
+        ((TextView) r.view.findViewById(R.id.tvTaskSpeed)).setText(speedText);
+        // 小叉：发取消命令给服务，立即移除该行；服务稍后的 cancelled 回执会再兜底移除一次（幂等）
+        final long taskId = r.id;
+        final String taskName = r.name;
+        r.view.findViewById(R.id.btnCancelTask).setOnClickListener(v -> {
+            DlnaReceiverService.cancel(this, taskId);
+            removeTask(taskId);
+            Toast.makeText(this, "已取消: " + (taskName.isEmpty() ? "媒体" : taskName), Toast.LENGTH_SHORT).show();
+        });
         updateTaskHeader();
     }
 
@@ -212,7 +248,7 @@ public class MainActivity extends Activity {
         activeTasks.clear();
         for (Bundle t : snap) {
             upsertTask(t.getLong("id"), t.getString("name"), t.getInt("percent"),
-                    t.getBoolean("waiting", false));
+                    t.getBoolean("waiting", false), t.getLong("speed", 0));
         }
         updateTaskHeader();
     }
@@ -250,6 +286,81 @@ public class MainActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1001);
+        }
+    }
+
+    /**
+     * 后台保活 + 流体云权限引导。每次启动都按真实状态检查，没开才引导，已开则完全不打扰。
+     * 这样用户误点「取消 / 稍后」后，下次启动仍会重新引导，不会因为一次性标记而永远错过。
+     * 电池优化白名单用系统对话框直接申请（Android 6+）；流体云是非运行时权限，只能引导到系统设置页。
+     */
+    private void guidePermissions() {
+        if (isFinishing() || isDestroyed()) return;
+
+        // 第一步：忽略电池优化 → 真正「无限制后台」。已在白名单则跳过，不弹。
+        if (Build.VERSION.SDK_INT >= 23) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                try {
+                    Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    i.setData(Uri.parse("package:" + getPackageName()));
+                    startActivityForResult(i, REQ_BATTERY);
+                    return; // 等结果回来再决定要不要引导流体云
+                } catch (Throwable ignored) {}
+            }
+        }
+        guidePromoted();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_BATTERY) guidePromoted();
+    }
+
+    /** 流体云 / 实时活动：非运行时权限，检测未开启则弹出自定义引导卡片，跳转系统通知设置页手动打开。 */
+    private void guidePromoted() {
+        if (isFinishing() || isDestroyed() || !promotedNeeded()) return;
+        try {
+            final Dialog d = new Dialog(this, android.R.style.Theme_Material_Dialog_NoActionBar);
+            d.setContentView(R.layout.dialog_promoted);
+            d.setCancelable(true);
+            Window w = d.getWindow();
+            if (w != null) {
+                w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                WindowManager.LayoutParams lp = w.getAttributes();
+                lp.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.86f);
+                lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+                w.setAttributes(lp);
+            }
+            ((Button) d.findViewById(R.id.btnPromotedGo)).setOnClickListener(v -> {
+                try {
+                    Intent i = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                    i.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                    startActivity(i);
+                } catch (Throwable t) {
+                    Toast.makeText(this, "请在系统设置 → 通知中开启本应用的实时活动", Toast.LENGTH_LONG).show();
+                }
+                d.dismiss();
+            });
+            d.findViewById(R.id.btnPromotedLater).setOnClickListener(v -> d.dismiss());
+            d.show();
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * 是否需要引导开启实时活动。canPostPromotedNotifications() 是 API 36 方法，
+     * 工程以 SDK 35 编译，用反射调用避免编译期引用；低版本 / 反射失败一律视为无需引导。
+     */
+    private boolean promotedNeeded() {
+        if (Build.VERSION.SDK_INT < 36) return false;
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            java.lang.reflect.Method m = NotificationManager.class.getMethod("canPostPromotedNotifications");
+            Object r = m.invoke(nm);
+            return r instanceof Boolean && !((Boolean) r);
+        } catch (Throwable t) {
+            return false;
         }
     }
 

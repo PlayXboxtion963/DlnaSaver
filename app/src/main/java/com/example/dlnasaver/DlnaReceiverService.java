@@ -30,6 +30,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
     public static final String ACTION_STOP = P + "STOP";
     public static final String ACTION_STATUS = P + "STATUS";
     public static final String ACTION_DOWNLOAD = P + "DOWNLOAD";
+    public static final String ACTION_CANCEL = P + "CANCEL";
 
     private static volatile boolean running = false;
     public static boolean isRunning() { return running; }
@@ -51,6 +52,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         String name;
         int percent;
         boolean waiting;
+        long speed;
         Task(String name, int percent, boolean waiting) {
             this.name = name; this.percent = percent; this.waiting = waiting;
         }
@@ -65,6 +67,13 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
 
     public static void stop(Context ctx) {
         ctx.startService(new Intent(ctx, DlnaReceiverService.class).setAction(ACTION_STOP));
+    }
+
+    /** 取消指定下载任务。服务用 startService 传递命令，onStartCommand 里转给下载器。 */
+    public static void cancel(Context ctx, long id) {
+        Intent i = new Intent(ctx, DlnaReceiverService.class).setAction(ACTION_CANCEL);
+        i.putExtra("id", id);
+        ctx.startService(i);
     }
 
     @Override
@@ -93,6 +102,10 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
             shutdown();
             stopSelf();
             return START_NOT_STICKY;
+        }
+        if (intent != null && ACTION_CANCEL.equals(intent.getAction())) {
+            if (downloader != null) downloader.cancel(intent.getLongExtra("id", -1));
+            return START_STICKY;
         }
         if (!running) startReceiver();
         return START_STICKY;
@@ -180,7 +193,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
     }
 
     @Override
-    public void onDownload(long id, String action, String name, int percent, long size, String uri) {
+    public void onDownload(long id, String action, String name, int percent, long size, String uri, long speed) {
         Bundle b = new Bundle();
         b.putLong("id", id);
         b.putString("action", action);
@@ -188,6 +201,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
         b.putInt("percent", percent);
         b.putLong("size", size);
         b.putString("uri", uri);
+        b.putLong("speed", speed);
         broadcast(ACTION_DOWNLOAD, b);
         synchronized (tasks) {
             switch (action) {
@@ -199,12 +213,14 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
                     break;
                 case "progress": {
                     Task t = tasks.get(id);
-                    if (t == null) tasks.put(id, new Task(name, percent, false));
+                    if (t == null) { t = new Task(name, percent, false); tasks.put(id, t); }
                     else { t.name = name; t.percent = percent; t.waiting = false; }
+                    t.speed = speed;
                     break;
                 }
                 case "done":
                 case "error":
+                case "cancelled":
                     tasks.remove(id);
                     break;
             }
@@ -216,6 +232,10 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
                 lastDownload = name;
                 lastPercent = percent;
                 notifyAggregate();
+                break;
+            case "cancelled":
+                if (activeCount() > 0) notifyAggregate();
+                else notificationManager.notify(NOTIFICATION_ID, notification("已取消下载", -1));
                 break;
             case "done":
                 // 下载完成不改状态：由 AVTransport 状态机在曲目末尾自然结束并释放设备
@@ -275,6 +295,7 @@ public class DlnaReceiverService extends Service implements ReceiverState.Listen
                 t.putString("name", e.getValue().name);
                 t.putInt("percent", e.getValue().percent);
                 t.putBoolean("waiting", e.getValue().waiting);
+                t.putLong("speed", e.getValue().speed);
                 snap.add(t);
             }
         }

@@ -292,6 +292,14 @@ public final class Util {
         return String.format(Locale.US, "%.2f GB", b / (1024f * 1024 * 1024));
     }
 
+    /** 把字节/秒格式化成下载速度，如「1.2 MB/s」。 */
+    public static String humanSpeed(long bps) {
+        if (bps <= 0) return "";
+        if (bps < 1024) return bps + " B/s";
+        if (bps < 1024 * 1024) return String.format(Locale.US, "%.1f KB/s", bps / 1024f);
+        return String.format(Locale.US, "%.1f MB/s", bps / (1024f * 1024));
+    }
+
     public static String httpDate() {
         return new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
                 .format(new Date());
